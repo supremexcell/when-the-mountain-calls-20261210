@@ -1,72 +1,109 @@
-// A tiny static server for game/ (Node 22, standard library only), so an entry can be played
-// locally without a build step: `node serve.ts` serves game/ on http://localhost:8080.
-// It sends the MIME types a browser game needs, refuses any path outside game/, and otherwise
-// does nothing clever: this is a development convenience, not a web server for the internet.
-import { createReadStream, statSync } from 'node:fs';
+// serve.ts — tiny static dev server for the game.
+//
+// Serves the sibling game/ directory over HTTP on localhost so the game can be
+// played in a desktop browser while it is being built. Nothing is listed and
+// nothing outside game/ is reachable.
+//
+//   node serve.ts            serves on port 8080
+//   node serve.ts --port 9000
+//   node serve.ts --port=9000
+//
+// Node 22, standard library only.
+
 import { createServer } from 'node:http';
-import { extname, join, normalize, resolve, sep } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { statSync } from 'node:fs';
+import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const root = resolve(fileURLToPath(new URL('./game', import.meta.url)));
-const args = process.argv.slice(2);
-const portIndex = args.indexOf('--port');
-const requested = portIndex === -1 ? 8080 : Number(args[portIndex + 1]);
-const port = Number.isInteger(requested) && requested > 0 && requested < 65536 ? requested : 8080;
+/** The directory this file lives in, resolved from its own URL. */
+const HERE = dirname(fileURLToPath(import.meta.url));
 
-const MIME: Record<string, string> = {
+/** The game tree being served. */
+const GAME_DIR = join(HERE, 'game');
+
+/** Fallback port when no --port flag is given. */
+const DEFAULT_PORT = 8080;
+
+/** Content type by file extension; anything else is served as bytes. */
+const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.svg': 'image/svg+xml',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
-  '.glb': 'model/gltf-binary',
-  '.gltf': 'model/gltf+json',
-  '.bin': 'application/octet-stream',
-  '.wasm': 'application/wasm',
-  '.wav': 'audio/wav',
-  '.mp3': 'audio/mpeg',
-  '.ogg': 'audio/ogg',
-  '.txt': 'text/plain; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
 };
 
-createServer((request, response) => {
-  const url = new URL(request.url ?? '/', 'http://localhost');
-  let pathname: string;
+/**
+ * The port to listen on: --port N or --port=N on the command line, else the
+ * default. A flag value that is not a whole port number falls back to the
+ * default rather than failing the server.
+ */
+function portFromArgs(argv: string[]): number {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--port' && i + 1 < argv.length) {
+      const n = Number(argv[i + 1]);
+      if (Number.isInteger(n) && n > 0 && n < 65536) return n;
+      return DEFAULT_PORT;
+    }
+    if (arg.startsWith('--port=')) {
+      const n = Number(arg.slice('--port='.length));
+      if (Number.isInteger(n) && n > 0 && n < 65536) return n;
+      return DEFAULT_PORT;
+    }
+  }
+  return DEFAULT_PORT;
+}
+
+/**
+ * The file inside game/ a request path names, or null when the path names
+ * nothing servable: a request for / serves index.html, a path that climbs out
+ * of game/ is refused, and a directory is never served (no listing).
+ */
+function fileForPath(requestPath: string): string | null {
+  const rel = requestPath === '/' ? '/index.html' : requestPath;
+  let decoded: string;
   try {
-    pathname = decodeURIComponent(url.pathname);
+    decoded = decodeURIComponent(rel);
   } catch {
-    response.writeHead(400).end('bad request');
-    return;
+    // A malformed % escape names no file; answer 404, not a server error.
+    return null;
   }
-  if (pathname.endsWith('/')) pathname += 'index.html';
-  const file = resolve(join(root, normalize(pathname)));
-  if (file !== root && !file.startsWith(root + sep)) {
-    response.writeHead(403).end('forbidden');
-    return;
-  }
-  let size: number;
+  const target = resolve(join(GAME_DIR, decoded));
+  if (target !== GAME_DIR && !target.startsWith(GAME_DIR + sep)) return null;
+  let st;
   try {
-    const stats = statSync(file);
-    if (!stats.isFile()) throw new Error('not a file');
-    size = stats.size;
+    st = statSync(target);
   } catch {
-    response.writeHead(404).end('not found');
-    return;
+    return null;
   }
-  response.writeHead(200, {
-    'content-type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
-    'content-length': size,
-    'cache-control': 'no-store',
-  });
-  createReadStream(file).pipe(response);
-}).listen(port, '127.0.0.1', () => {
-  console.log(`game/ is on http://localhost:${port}`);
+  return st.isFile() ? target : null;
+}
+
+const PORT = portFromArgs(process.argv.slice(2));
+
+const server = createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const file = fileForPath(url.pathname);
+    if (file === null) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('404 not found\n');
+      return;
+    }
+    const body = await readFile(file);
+    res.writeHead(200, { 'content-type': CONTENT_TYPES[extname(file)] ?? 'application/octet-stream' });
+    res.end(body);
+  } catch (err) {
+    res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end(`500 server error: ${(err as Error).message}\n`);
+  }
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`Serving game/ at http://localhost:${PORT}/`);
 });
